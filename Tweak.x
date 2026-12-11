@@ -48,11 +48,6 @@ static NSArray<UIWindow *> *FSAllWindows(void) {
             [out addObject:w];
         }
     }
-    if (out.count == 0) {
-        for (UIWindow *w in UIApplication.sharedApplication.windows) {
-            if (!w.isHidden) [out addObject:w];
-        }
-    }
     return out;
 }
 
@@ -360,8 +355,20 @@ static void FSReplacementPlayImmediately(AVPlayer *self, SEL _cmd, float rate) {
     ((void (*)(id, SEL, float))gOrigPlayImmediately)(self, _cmd, rate);
 }
 
-#pragma mark - 探针
+#pragma mark - 探针：打印控制器树，用来锁死「下一条」入口
 
+/// 递归打印控制器树（用 C 函数，避免 block 自引用导致 ARC retain-cycle 报错）
+static void FSDumpControllerTree(UIViewController *vc, int depth, int *counter) {
+    if (!vc || depth > 3 || *counter > 40) return;
+    (*counter)++;
+    FSLog(@"probe: %*s%@", depth * 2, "", NSStringFromClass([vc class]));
+    for (UIViewController *child in vc.childViewControllers) {
+        FSDumpControllerTree(child, depth + 1, counter);
+    }
+    if (vc.presentedViewController) {
+        FSDumpControllerTree(vc.presentedViewController, depth + 1, counter);
+    }
+}
 static void FSDumpContextOnce(void) {
     static BOOL done = NO;
     if (done) return;
@@ -371,16 +378,8 @@ static void FSDumpContextOnce(void) {
     for (UIWindow *w in FSAllWindows()) {
         FSLog(@"probe: window %@  root=%@", NSStringFromClass([w class]),
               NSStringFromClass([w.rootViewController class]));
-        __block int n = 0;
-        __block void (^walk)(UIViewController *, int);
-        walk = ^(UIViewController *c, int d) {
-            if (!c || d > 3 || n > 40) return;
-            n++;
-            FSLog(@"probe: %*s%@", d * 2, "", NSStringFromClass([c class]));
-            for (UIViewController *child in c.childViewControllers) walk(child, d + 1);
-            if (c.presentedViewController) walk(c.presentedViewController, d + 1);
-        };
-        walk(w.rootViewController, 0);
+        int counter = 0;
+        FSDumpControllerTree(w.rootViewController, 0, &counter);
     }
 }
 
