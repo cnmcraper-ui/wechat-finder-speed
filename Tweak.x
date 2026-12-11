@@ -51,13 +51,6 @@ static NSArray<UIWindow *> *FSAllWindows(void) {
     return out;
 }
 
-static UIWindow *FSKeyWindow(void) {
-    for (UIWindow *w in FSAllWindows()) {
-        if (w.isKeyWindow) return w;
-    }
-    return FSAllWindows().firstObject;
-}
-
 /// 类名是否像视频号
 static BOOL FSClassLooksLikeFinder(NSString *cls) {
     if (!cls.length) return NO;
