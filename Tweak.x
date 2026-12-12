@@ -1,11 +1,15 @@
 //
-//  Tweak.x  —  FinderSpeed (Full Diagnostic Probe v2)
-//  微信视频号：定位真实播放器、倍速入口与翻页入口
+//  Tweak.x  —  FinderSpeed
+//  微信视频号增强：
+//  1. 进视频号默认 1.75x 播放（记忆上次选择的倍率）
+//  2. 视频播完自动播下一条
+//  3. 仅在视频号显示可拖动悬浮球，点击循环切换：1.25 → 1.5 → 1.75 → 2 → 3 → 1.25
 //
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <math.h>
 #import <string.h>
 
@@ -16,9 +20,30 @@
 static NSString *const kPrefRate = @"FinderSpeed.rate";
 static NSString *const kPrefX    = @"FinderSpeed.ballX";
 static NSString *const kPrefY    = @"FinderSpeed.ballY";
-static float gTargetRate = 1.75f;
 
-#pragma mark - 基础工具
+static float gTargetRate = 1.75f;
+static BOOL gApplyingRate = NO;
+static NSTimeInterval gLastNativeAutoNextTime = 0;
+static __weak UIView *gLastAppliedCell = nil;
+static __weak UIView *gLastEndedCell = nil;
+static NSTimeInterval gLastEndedTime = 0;
+
+static NSTimeInterval FSNow(void) {
+    return NSProcessInfo.processInfo.systemUptime;
+}
+
+static NSArray<NSNumber *> *FSRateOptions(void) {
+    return @[@1.25f, @1.5f, @1.75f, @2.0f, @3.0f];
+}
+
+static NSString *FSRateLabel(float r) {
+    if (fabsf(r - 2.0f) < 0.01f) return @"2x";
+    if (fabsf(r - 3.0f) < 0.01f) return @"3x";
+    if (fabsf(r - 1.5f) < 0.01f) return @"1.5x";
+    return [NSString stringWithFormat:@"%.2fx", r];
+}
+
+#pragma mark - 基础视图/场景工具
 
 static UIWindowScene *FSActiveWindowScene(void) {
     UIWindowScene *fallback = nil;
@@ -58,391 +83,372 @@ static NSArray<UIView *> *FSAllViews(void) {
     return all;
 }
 
-static BOOL FSIsFinderViewVisible(UIView *v) {
+static BOOL FSIsVisibleView(UIView *v) {
     if (!v || v.isHidden || v.alpha < 0.01 || !v.window) return NO;
     CGRect f = v.frame;
     return f.size.width > 10 && f.size.height > 10;
 }
 
-static BOOL FSIsInFinder(void) {
-    for (UIView *v in FSAllViews()) {
-        NSString *cls = NSStringFromClass([v class]);
-        if (([cls containsString:@"WCFinderFeedVideoCollectionViewCell"] ||
-             [cls containsString:@"WCFinderFullNewMultiMediaView"] ||
-             [cls containsString:@"WCFinderFullMultiMediaView"]) &&
-            FSIsFinderViewVisible(v)) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
-#pragma mark - 探针工具
-
-static BOOL FSShouldStopClass(Class c) {
-    if (!c) return YES;
-    return (c == [UIView class] ||
-            c == [UIControl class] ||
-            c == [UIButton class] ||
-            c == [UICollectionViewCell class] ||
-            c == [UICollectionView class] ||
-            c == [UIScrollView class] ||
-            c == [UIViewController class] ||
-            c == [UIResponder class] ||
-            c == [NSObject class]);
-}
-
-static BOOL FSIsPrimitiveFoundationClass(NSString *cls) {
-    static NSSet *skip = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        skip = [NSSet setWithObjects:
-                @"NSString", @"__NSCFConstantString", @"__NSCFString", @"NSTaggedPointerString",
-                @"NSNumber", @"__NSCFNumber", @"NSValue", @"NSDate", @"NSURL", @"NSData",
-                @"UIColor", @"UIDeviceRGBColor", @"UIFont", @"UIImage", @"NSIndexPath",
-                @"CALayer", @"CAShapeLayer", @"CAGradientLayer", @"CATextLayer",
-                nil];
-    });
-    if ([skip containsObject:cls]) return YES;
-    if ([cls hasPrefix:@"__NSCF"] || [cls hasPrefix:@"NSConcrete"] || [cls hasPrefix:@"UIImage"]) return YES;
-    return NO;
-}
-
-static BOOL FSIsInterestingIvarClass(NSString *cls) {
-    const char *s = cls.UTF8String;
-    if (!s) return NO;
-    const char *keys[] = {
-        "Player", "Play", "Video", "Media", "Render", "Decoder", "Engine",
-        "Speed", "Rate", "Thumb", "TP", "TX", "WCPlayer", "Finder",
-        "Wrap", "Core", "Kernel", "VM", "ViewModel", "Adapter", "Manager",
-        "Controller", "Delegate", "Item", "Content", "Progress", "Panel"
-    };
-    for (int i = 0; i < (int)(sizeof(keys) / sizeof(keys[0])); i++) {
-        if (strcasestr(s, keys[i]) != NULL) return YES;
-    }
-    return NO;
-}
-
-static BOOL FSIsInterestingPlayerClass(NSString *cls) {
-    const char *s = cls.UTF8String;
-    if (!s) return NO;
-    const char *keys[] = {"Player", "TP", "TX", "WCPlayer", "Speed", "Rate", "PlayCore"};
-    for (int i = 0; i < (int)(sizeof(keys) / sizeof(keys[0])); i++) {
-        if (strcasestr(s, keys[i]) != NULL) return YES;
-    }
-    return NO;
-}
-
-static void FSDumpIvars(id obj, int depth, NSMutableSet<NSString *> *visitedPtrs,
-                        NSMutableArray *discoveredObjs, int *budget) {
-    if (!obj || depth > 3 || *budget <= 0) return;
-
-    NSString *ptr = [NSString stringWithFormat:@"%p", obj];
-    if ([visitedPtrs containsObject:ptr]) return;
-    [visitedPtrs addObject:ptr];
-
-    Class cls = object_getClass(obj);
-    while (cls && !FSShouldStopClass(cls) && *budget > 0) {
-        NSString *ownerName = NSStringFromClass(cls);
-        unsigned int count = 0;
-        Ivar *ivars = class_copyIvarList(cls, &count);
-        for (unsigned int i = 0; i < count && *budget > 0; i++) {
-            const char *name = ivar_getName(ivars[i]);
-            const char *type = ivar_getTypeEncoding(ivars[i]);
-            ptrdiff_t offset = ivar_getOffset(ivars[i]);
-            if (!name || !type || offset <= 0 || strcmp(name, "isa") == 0) continue;
-
-            if (type[0] != '@') {
-                if (depth <= 1 &&
-                    (strcasestr(name, "rate") || strcasestr(name, "speed") ||
-                     strcasestr(name, "play") || strcasestr(name, "loop") ||
-                     strcasestr(name, "auto") || strcasestr(name, "duration"))) {
-                    FSLog(@"  %*sSCALAR [%@] %s (%s)", depth * 2, "", ownerName, name, type);
-                    (*budget)--;
-                }
-                continue;
-            }
-
-            @try {
-                id val = object_getIvar(obj, ivars[i]);
-                if (!val) continue;
-                NSString *vcls = NSStringFromClass(object_getClass(val));
-
-                if (depth == 0 || FSIsInterestingIvarClass(vcls)) {
-                    FSLog(@"  %*sIVAR [%@] %s = %@ (%p)", depth * 2, "", ownerName, name, vcls, val);
-                    (*budget)--;
-                }
-
-                if ([val isKindOfClass:[NSArray class]]) {
-                    NSArray *arr = (NSArray *)val;
-                    if (arr.count > 0 && depth <= 1) {
-                        id first = arr.firstObject;
-                        NSString *fcls = NSStringFromClass(object_getClass(first));
-                        FSLog(@"  %*s  ARR[0/%lu] = %@", depth * 2, "", (unsigned long)arr.count, fcls);
-                        if (FSIsInterestingIvarClass(fcls) && !FSIsPrimitiveFoundationClass(fcls)) {
-                            [discoveredObjs addObject:first];
-                            FSDumpIvars(first, depth + 1, visitedPtrs, discoveredObjs, budget);
-                        }
-                    }
-                    continue;
-                }
-
-                if (FSIsPrimitiveFoundationClass(vcls)) continue;
-                if (FSIsInterestingIvarClass(vcls)) {
-                    [discoveredObjs addObject:val];
-                    FSDumpIvars(val, depth + 1, visitedPtrs, discoveredObjs, budget);
-                } else if (depth == 0) {
-                    FSDumpIvars(val, depth + 1, visitedPtrs, discoveredObjs, budget);
-                }
-            } @catch (NSException *e) {
-            }
-        }
-        free(ivars);
-        cls = class_getSuperclass(cls);
-    }
-}
-
-static BOOL FSMethodMatchesFilter(const char *nm) {
-    const char *keys[] = {
-        "rate", "speed", "play", "pause", "stop", "video", "next",
-        "scroll", "end", "finish", "complete", "loop", "progress",
-        "time", "duration", "seek", "fast", "slow", "btn", "tap", "click"
-    };
-    for (int i = 0; i < (int)(sizeof(keys) / sizeof(keys[0])); i++) {
-        if (strcasestr(nm, keys[i]) != NULL) return YES;
-    }
-    return NO;
-}
-
-static void FSDumpMethods(Class rootCls, BOOL dumpAll, NSMutableSet<NSString *> *dumpedClasses) {
-    Class c = rootCls;
-    while (c && !FSShouldStopClass(c)) {
-        NSString *cname = NSStringFromClass(c);
-        if ([dumpedClasses containsObject:cname]) {
-            c = class_getSuperclass(c);
-            continue;
-        }
-        [dumpedClasses addObject:cname];
-
-        unsigned int mcount = 0;
-        Method *methods = class_copyMethodList(c, &mcount);
-        FSLog(@"---- methods of %@ (%u, all=%d) ----", cname, mcount, dumpAll ? 1 : 0);
-        int shown = 0;
-        for (unsigned int i = 0; i < mcount; i++) {
-            const char *nm = sel_getName(method_getName(methods[i]));
-            if (!nm) continue;
-            if (dumpAll || FSMethodMatchesFilter(nm)) {
-                FSLog(@"  M -%s", nm);
-                if (++shown >= 150) {
-                    FSLog(@"  M ...(truncated at 150)");
-                    break;
-                }
-            }
-        }
-        free(methods);
-        c = class_getSuperclass(c);
-    }
-}
-
-static void FSWalkView(UIView *v, int depth, int maxDepth, int *counter) {
-    if (!v || depth > maxDepth || *counter > 120) return;
-    (*counter)++;
-    FSLog(@"  %*s%@ frame=%@ hid=%d", depth * 2, "",
-          NSStringFromClass([v class]), NSStringFromCGRect(v.frame), v.isHidden ? 1 : 0);
-    for (UIView *s in v.subviews) FSWalkView(s, depth + 1, maxDepth, counter);
-}
-
-static void FSDumpTargetClassesOnce(void) {
-    static BOOL done = NO;
-    if (done) return;
-    done = YES;
-
-    int total = objc_getClassList(NULL, 0);
-    if (total <= 0) return;
-    Class *classes = (Class *)malloc(sizeof(Class) * (size_t)total);
-    if (!classes) return;
-    total = objc_getClassList(classes, total);
-
-    FSLog(@"==== runtime player/speed classes (total=%d) ====", total);
-    int shown = 0;
-    for (int i = 0; i < total && shown < 200; i++) {
-        const char *nm = class_getName(classes[i]);
-        if (!nm) continue;
-        BOOL hit = NO;
-        if (strstr(nm, "WCPlayer") != NULL) hit = YES;
-        else if (strstr(nm, "TPPlayer") != NULL || strstr(nm, "TPThumb") != NULL || strstr(nm, "TPVod") != NULL) hit = YES;
-        else if (strstr(nm, "TXVod") != NULL || strstr(nm, "TXLive") != NULL || strstr(nm, "TXPlayer") != NULL) hit = YES;
-        else if (strstr(nm, "WCFinder") != NULL &&
-                 (strcasestr(nm, "Player") || strcasestr(nm, "Speed") || strcasestr(nm, "Rate") || strcasestr(nm, "Video"))) hit = YES;
-        else if (strstr(nm, "WeChat.") != NULL &&
-                 (strcasestr(nm, "Player") || strcasestr(nm, "Speed") || strcasestr(nm, "Rate") || strcasestr(nm, "Finder"))) hit = YES;
-        else if (strcasestr(nm, "PlayRate") || strcasestr(nm, "PlaybackRate") || strcasestr(nm, "VideoSpeed")) hit = YES;
-
-        if (hit) {
-            FSLog(@"  CLS %s", nm);
-            shown++;
-        }
-    }
-    FSLog(@"==== end runtime classes (%d shown) ====", shown);
-    free(classes);
-}
-
-static void FSDumpControlsAndGestures(void) {
-    FSLog(@"==== Finder controls & gestures ====");
-    NSArray<UIView *> *views = FSAllViews();
-    int btnCount = 0;
-    int gestCount = 0;
-    UIControlEvents events[] = {
-        UIControlEventTouchUpInside,
-        UIControlEventTouchDown,
-        UIControlEventValueChanged,
-        UIControlEventPrimaryActionTriggered
-    };
-
-    for (UIView *v in views) {
-        if ([v isKindOfClass:[UIControl class]] && btnCount < 80) {
-            UIControl *ctl = (UIControl *)v;
-            if (!ctl.window || ctl.frame.size.width < 1) continue;
-            CGRect screenRect = [ctl convertRect:ctl.bounds toView:nil];
-            if (screenRect.origin.y < -50 || screenRect.origin.y > 900) continue;
-
-            NSString *title = nil;
-            if ([ctl isKindOfClass:[UIButton class]]) {
-                UIButton *b = (UIButton *)ctl;
-                title = b.currentTitle ?: b.titleLabel.text;
-            }
-            NSMutableArray *acts = [NSMutableArray array];
-            for (id tgt in ctl.allTargets) {
-                for (int e = 0; e < 4; e++) {
-                    NSArray<NSString *> *list = [ctl actionsForTarget:tgt forControlEvent:events[e]];
-                    for (NSString *a in list) {
-                        [acts addObject:[NSString stringWithFormat:@"%@->%@", NSStringFromClass(object_getClass(tgt)), a]];
-                    }
-                }
-            }
-            if (acts.count > 0 || title.length > 0 || ctl.accessibilityLabel.length > 0) {
-                FSLog(@"  CTL %@ rect=%@ hid=%d title=%@ a11y=%@ acts=[%@]",
-                      NSStringFromClass([ctl class]),
-                      NSStringFromCGRect(screenRect),
-                      ctl.isHidden ? 1 : 0,
-                      title ?: @"",
-                      ctl.accessibilityLabel ?: @"",
-                      [acts componentsJoinedByString:@", "]);
-                btnCount++;
-            }
-        }
-
-        NSString *vcls = NSStringFromClass([v class]);
-        if ([vcls containsString:@"WCFinder"] || [vcls containsString:@"Player"]) {
-            for (UIGestureRecognizer *gr in v.gestureRecognizers) {
-                if (gestCount >= 40) break;
-                FSLog(@"  GR on %@: %@", vcls, gr);
-                gestCount++;
-            }
-        }
-    }
-    FSLog(@"==== end controls (%d) & gestures (%d) ====", btnCount, gestCount);
-}
-
-static UIView *FSFindBestOnScreenCell(NSArray<UIView *> *views, NSString *clsMatch) {
+static UIView *FSFindActiveFinderView(NSString *clsNamePart) {
     UIView *fallback = nil;
     CGPoint center = CGPointMake(195.0, 422.0);
-    for (UIView *v in views) {
+    for (UIView *v in FSAllViews()) {
         NSString *cls = NSStringFromClass([v class]);
-        if (![cls containsString:clsMatch]) continue;
+        if (![cls containsString:clsNamePart]) continue;
+        if (!FSIsVisibleView(v)) continue;
         if (!fallback) fallback = v;
-        if (!FSIsFinderViewVisible(v)) continue;
         CGRect r = [v convertRect:v.bounds toView:nil];
         if (CGRectContainsPoint(r, center)) return v;
     }
     return fallback;
 }
 
-static void FSRunFullProbe(const char *reason) {
-    FSLog(@"================ PROBE START (%s) ================", reason);
-    FSDumpTargetClassesOnce();
+static BOOL FSIsInFinder(void) {
+    if (FSFindActiveFinderView(@"WCFinderFeedVideoCollectionViewCell")) return YES;
+    if (FSFindActiveFinderView(@"WCFinderFullNewMultiMediaView")) return YES;
+    if (FSFindActiveFinderView(@"WCFinderFullMultiMediaView")) return YES;
+    return NO;
+}
 
-    NSArray<UIView *> *views = FSAllViews();
-    UIView *cell = FSFindBestOnScreenCell(views, @"WCFinderFeedVideoCollectionViewCell");
-    if (!cell) cell = FSFindBestOnScreenCell(views, @"WCFinderFullNewMultiMediaView");
-    if (!cell) cell = FSFindBestOnScreenCell(views, @"WCFinderFullMultiMediaView");
+#pragma mark - 播放器方法/编码探测（一次性诊断）
 
-    if (!cell) {
-        FSLog(@"probe: no Finder cell/media view found (views=%lu)", (unsigned long)views.count);
-        FSLog(@"================ PROBE END ================");
+static void FSDumpClassMethodsWithTypes(const char *clsName, BOOL allMethods) {
+    Class c = objc_getClass(clsName);
+    if (!c) {
+        FSLog(@"  [class missing: %s]", clsName);
         return;
     }
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(c, &count);
+    FSLog(@"---- %s (%u methods) ----", clsName, count);
+    int shown = 0;
+    for (unsigned int i = 0; i < count && shown < 160; i++) {
+        const char *nm = sel_getName(method_getName(methods[i]));
+        const char *enc = method_getTypeEncoding(methods[i]);
+        if (!nm) continue;
+        if (allMethods ||
+            strcasestr(nm, "rate") || strcasestr(nm, "speed") ||
+            strcasestr(nm, "play") || strcasestr(nm, "loop") ||
+            strcasestr(nm, "end")  || strcasestr(nm, "next") ||
+            strcasestr(nm, "auto") || strcasestr(nm, "pause") ||
+            strcasestr(nm, "stop") || strcasestr(nm, "time")) {
+            FSLog(@"  M -%s  [%s]", nm, enc ? enc : "?");
+            shown++;
+        }
+    }
+    free(methods);
+}
 
-    FSLog(@"TARGET CELL: %@ (%p) frame=%@", NSStringFromClass([cell class]), cell, NSStringFromCGRect(cell.frame));
+static void FSDumpPlayerStackOnce(void) {
+    static BOOL dumped = NO;
+    if (dumped) return;
+    dumped = YES;
+    FSLog(@"==== PLAYER STACK SIGNATURES ====");
+    FSDumpClassMethodsWithTypes("WCPlayerView", NO);
+    FSDumpClassMethodsWithTypes("WCCorePlayer", NO);
+    FSDumpClassMethodsWithTypes("WCThumbPlayer", YES);
+    FSDumpClassMethodsWithTypes("WCTPPlayer", YES);
+    FSDumpClassMethodsWithTypes("TPPlayer", NO);
+    FSDumpClassMethodsWithTypes("WCFinderPortraitProgressPanelView", NO);
+    FSDumpClassMethodsWithTypes("WCFinderFeedVideoCollectionViewCell", NO);
+    FSDumpClassMethodsWithTypes("WCFinderFullMultiMediaTableViewCell", NO);
+    FSDumpClassMethodsWithTypes("WCFinderTLBaseViewController", NO);
+    FSLog(@"==== END PLAYER STACK SIGNATURES ====");
+}
 
-    // 1. Responder chain -> VC
-    UIViewController *vc = nil;
-    FSLog(@"---- responder chain ----");
-    for (UIResponder *r = cell; r; r = r.nextResponder) {
-        FSLog(@"  R %@", NSStringFromClass([r class]));
-        if (!vc && [r isKindOfClass:[UIViewController class]]) vc = (UIViewController *)r;
+#pragma mark - ABI 安全的倍速调用
+
+static BOOL FSInvokeSetPlayRate(id target, float rate) {
+    if (!target) return NO;
+    SEL sel = @selector(setPlayRate:);
+    Method m = class_getInstanceMethod(object_getClass(target), sel);
+    if (!m || method_getNumberOfArguments(m) < 3) return NO;
+
+    char argType[32] = {0};
+    method_getArgumentType(m, 2, argType, sizeof(argType));
+    if (argType[0] == 'f') {
+        ((void (*)(id, SEL, float))objc_msgSend)(target, sel, rate);
+        return YES;
+    }
+    if (argType[0] == 'd') {
+        ((void (*)(id, SEL, double))objc_msgSend)(target, sel, (double)rate);
+        return YES;
+    }
+    FSLog(@"setPlayRate: unexpected argType=%s on %@", argType, NSStringFromClass(object_getClass(target)));
+    return NO;
+}
+
+static id FSFindResponderOrSuperview(UIView *start, NSString *clsMatch) {
+    for (UIResponder *r = start; r; r = r.nextResponder) {
+        if ([NSStringFromClass([r class]) containsString:clsMatch]) return r;
         if ([r isKindOfClass:[UIWindow class]]) break;
     }
+    return nil;
+}
 
-    // 2. Collect extra hosts
-    UIView *mmView = FSFindBestOnScreenCell(views, @"WCFinderFullNewMultiMediaView");
-    if (!mmView) mmView = FSFindBestOnScreenCell(views, @"WCFinderFullMultiMediaView");
-    UIView *collView = FSFindBestOnScreenCell(views, @"WCFinderFullMultiMediaCollectionView");
-    UIView *progView = FSFindBestOnScreenCell(views, @"WCFinderPortraitProgressPanelView");
+static void FSApplyRateToCell(UIView *cell, const char *reason) {
+    if (!cell) return;
+    gApplyingRate = YES;
+    BOOL okCell = FSInvokeSetPlayRate(cell, gTargetRate);
+    id mmView = FSFindResponderOrSuperview(cell, @"WCFinderFullNewMultiMediaView");
+    if (!mmView) mmView = FSFindResponderOrSuperview(cell, @"WCFinderFullMultiMediaView");
+    id tableCell = FSFindResponderOrSuperview(cell, @"WCFinderFullMultiMediaTableViewCell");
 
-    // 3. Ivar dumps
-    NSMutableSet<NSString *> *visitedPtrs = [NSMutableSet set];
-    NSMutableArray *discoveredObjs = [NSMutableArray array];
-    int budget = 360;
-
-    FSLog(@"---- ivars of CELL %@ ----", NSStringFromClass([cell class]));
-    FSDumpIvars(cell, 0, visitedPtrs, discoveredObjs, &budget);
-
-    if (mmView && mmView != cell) {
-        FSLog(@"---- ivars of MMVIEW %@ ----", NSStringFromClass([mmView class]));
-        FSDumpIvars(mmView, 0, visitedPtrs, discoveredObjs, &budget);
+    // 优先走 tableCell / mmView / cell（三者内部通常逐层透传到播放器）
+    BOOL okTable = NO;
+    BOOL okMM = NO;
+    if (!okCell) {
+        okTable = FSInvokeSetPlayRate(tableCell, gTargetRate);
+        if (!okTable) okMM = FSInvokeSetPlayRate(mmView, gTargetRate);
     }
-    if (vc) {
-        FSLog(@"---- ivars of VC %@ ----", NSStringFromClass([vc class]));
-        FSDumpIvars(vc, 0, visitedPtrs, discoveredObjs, &budget);
+    gApplyingRate = NO;
+    FSLog(@"apply(%s): rate=%.2f cell=%d table=%d mm=%d (%@)",
+          reason, gTargetRate, okCell ? 1 : 0, okTable ? 1 : 0, okMM ? 1 : 0,
+          NSStringFromClass([cell class]));
+}
+
+static void FSApplyRateNow(const char *reason) {
+    UIView *cell = FSFindActiveFinderView(@"WCFinderFeedVideoCollectionViewCell");
+    if (cell) {
+        gLastAppliedCell = cell;
+        FSApplyRateToCell(cell, reason);
+        return;
     }
+    UIView *mmView = FSFindActiveFinderView(@"WCFinderFullNewMultiMediaView");
+    if (!mmView) mmView = FSFindActiveFinderView(@"WCFinderFullMultiMediaView");
+    if (mmView) {
+        gApplyingRate = YES;
+        BOOL ok = FSInvokeSetPlayRate(mmView, gTargetRate);
+        gApplyingRate = NO;
+        FSLog(@"apply(%s): mmView=%.2f ok=%d", reason, gTargetRate, ok ? 1 : 0);
+    } else {
+        FSLog(@"apply(%s): no active Finder cell", reason);
+    }
+}
 
-    // 4. Methods of cell, mmView, collView, vc, and discovered player/VM objects
-    NSMutableSet<NSString *> *dumpedClasses = [NSMutableSet set];
-    FSDumpMethods(object_getClass(cell), NO, dumpedClasses);
-    if (mmView) FSDumpMethods(object_getClass(mmView), NO, dumpedClasses);
-    if (collView) FSDumpMethods(object_getClass(collView), NO, dumpedClasses);
-    if (vc) FSDumpMethods(object_getClass(vc), NO, dumpedClasses);
+#pragma mark - 自动连播下一条
 
-    int extraShown = 0;
-    for (id obj in discoveredObjs) {
-        Class dc = object_getClass(obj);
-        NSString *dname = NSStringFromClass(dc);
-        if ([dumpedClasses containsObject:dname]) continue;
-        BOOL isPlayer = FSIsInterestingPlayerClass(dname);
-        if (isPlayer || [dname containsString:@"WCFinder"]) {
-            FSDumpMethods(dc, isPlayer, dumpedClasses);
-            if (++extraShown >= 14) break;
+static BOOL FSTriggerNextVideoFallback(UIView *endedCell) {
+    UIView *cur = endedCell ?: FSFindActiveFinderView(@"WCFinderFeedVideoCollectionViewCell");
+    UITableViewCell *tbCell = nil;
+    UITableView *tv = nil;
+    for (UIView *v = cur; v; v = v.superview) {
+        if (!tbCell && [v isKindOfClass:[UITableViewCell class]]) tbCell = (UITableViewCell *)v;
+        if ([v isKindOfClass:[UITableView class]]) { tv = (UITableView *)v; break; }
+    }
+    if (tv && tbCell) {
+        NSIndexPath *ip = [tv indexPathForCell:tbCell];
+        if (ip) {
+            NSInteger rows = [tv numberOfRowsInSection:ip.section];
+            if (ip.row + 1 < rows) {
+                NSIndexPath *nextIP = [NSIndexPath indexPathForRow:ip.row + 1 inSection:ip.section];
+                FSLog(@"autoNext: tableView scroll row %ld -> %ld", (long)ip.row, (long)nextIP.row);
+                [tv scrollToRowAtIndexPath:nextIP atScrollPosition:UITableViewScrollPositionTop animated:YES];
+                return YES;
+            }
+        }
+        CGFloat page = tv.bounds.size.height;
+        if (page > 100 && tv.contentOffset.y + page < tv.contentSize.height + 10) {
+            FSLog(@"autoNext: tableView offset %.0f -> %.0f", tv.contentOffset.y, tv.contentOffset.y + page);
+            [tv setContentOffset:CGPointMake(tv.contentOffset.x, tv.contentOffset.y + page) animated:YES];
+            return YES;
+        }
+    }
+    FSLog(@"autoNext: fallback could not find next row");
+    return NO;
+}
+
+static void FSScheduleAutoNextForCell(UIView *cell, const char *source) {
+    NSTimeInterval now = FSNow();
+    if (cell && cell == gLastEndedCell && (now - gLastEndedTime) < 1.2) {
+        return; // 去重：onPlayToEnd 和 contentMediaDidEndPlay 可能同一次触发
+    }
+    gLastEndedCell = cell;
+    gLastEndedTime = now;
+    NSTimeInterval triggerAt = now;
+
+    FSLog(@"ended(%s): scheduling auto-next check", source);
+    __weak UIView *wCell = cell;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (gLastNativeAutoNextTime >= triggerAt - 0.1) {
+            FSLog(@"autoNext: handled natively by WeChat");
+            return;
+        }
+        UIView *c = wCell ?: FSFindActiveFinderView(@"WCFinderFeedVideoCollectionViewCell");
+        FSTriggerNextVideoFallback(c);
+    });
+}
+
+#pragma mark - Runtime Swizzle 工具与 Hook 实现
+
+static IMP gOrigCellSetRate = NULL;
+static IMP gOrigTableSetRate = NULL;
+static IMP gOrigMMSetRate = NULL;
+static IMP gOrigOnStartPlay = NULL;
+static IMP gOrigOnPlayToEnd = NULL;
+static IMP gOrigDidEndPlayVC = NULL;
+static IMP gOrigIsAutoPlayOn = NULL;
+static IMP gOrigTryAutoNextVoid = NULL;
+static IMP gOrigTryAutoNextBool = NULL;
+
+static float FSNormalizeIncomingRate(float r, const char *tag) {
+    if (!gApplyingRate && r > 0.01f && r <= 1.01f && fabsf(gTargetRate - 1.0f) > 0.01f) {
+        FSLog(@"hook(%s): override %.2f -> %.2f", tag, r, gTargetRate);
+        return gTargetRate;
+    }
+    return r;
+}
+
+static void FSHookCellSetRateF(id self, SEL _cmd, float r) {
+    r = FSNormalizeIncomingRate(r, "cell-f");
+    if (gOrigCellSetRate) ((void (*)(id, SEL, float))gOrigCellSetRate)(self, _cmd, r);
+}
+static void FSHookCellSetRateD(id self, SEL _cmd, double r) {
+    r = (double)FSNormalizeIncomingRate((float)r, "cell-d");
+    if (gOrigCellSetRate) ((void (*)(id, SEL, double))gOrigCellSetRate)(self, _cmd, r);
+}
+
+static void FSHookTableSetRateF(id self, SEL _cmd, float r) {
+    r = FSNormalizeIncomingRate(r, "table-f");
+    if (gOrigTableSetRate) ((void (*)(id, SEL, float))gOrigTableSetRate)(self, _cmd, r);
+}
+static void FSHookTableSetRateD(id self, SEL _cmd, double r) {
+    r = (double)FSNormalizeIncomingRate((float)r, "table-d");
+    if (gOrigTableSetRate) ((void (*)(id, SEL, double))gOrigTableSetRate)(self, _cmd, r);
+}
+
+static void FSHookMMSetRateF(id self, SEL _cmd, float r) {
+    r = FSNormalizeIncomingRate(r, "mm-f");
+    if (gOrigMMSetRate) ((void (*)(id, SEL, float))gOrigMMSetRate)(self, _cmd, r);
+}
+static void FSHookMMSetRateD(id self, SEL _cmd, double r) {
+    r = (double)FSNormalizeIncomingRate((float)r, "mm-d");
+    if (gOrigMMSetRate) ((void (*)(id, SEL, double))gOrigMMSetRate)(self, _cmd, r);
+}
+
+static void FSHookOnStartPlay(id self, SEL _cmd, id playerView) {
+    if (gOrigOnStartPlay) ((void (*)(id, SEL, id))gOrigOnStartPlay)(self, _cmd, playerView);
+    if (![self isKindOfClass:[UIView class]]) return;
+    UIView *cell = (UIView *)self;
+    gLastAppliedCell = cell;
+    FSApplyRateToCell(cell, "onStartPlay");
+    __weak UIView *wCell = cell;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (wCell) FSApplyRateToCell(wCell, "onStartPlay-retry");
+    });
+}
+
+static void FSHookOnPlayToEnd(id self, SEL _cmd) {
+    if (gOrigOnPlayToEnd) ((void (*)(id, SEL))gOrigOnPlayToEnd)(self, _cmd);
+    UIView *cell = [self isKindOfClass:[UIView class]] ? (UIView *)self : nil;
+    FSScheduleAutoNextForCell(cell, "cell-onPlayToEnd");
+}
+
+static void FSHookDidEndPlayVC(id self, SEL _cmd, id mediaInfo, id contentVM, id report) {
+    if (gOrigDidEndPlayVC) ((void (*)(id, SEL, id, id, id))gOrigDidEndPlayVC)(self, _cmd, mediaInfo, contentVM, report);
+    FSScheduleAutoNextForCell(FSFindActiveFinderView(@"WCFinderFeedVideoCollectionViewCell"), "vc-contentMediaDidEndPlay");
+}
+
+static BOOL FSHookIsAutoPlaySwitchOn(id self, SEL _cmd) {
+    if (gOrigIsAutoPlayOn) {
+        (void)((BOOL (*)(id, SEL))gOrigIsAutoPlayOn)(self, _cmd);
+    }
+    return YES;
+}
+
+static void FSHookTryAutoNextVoid(id self, SEL _cmd, id contentVM) {
+    gLastNativeAutoNextTime = FSNow();
+    FSLog(@"native tryAutoPlayNextFeedAfterContentVM: called");
+    if (gOrigTryAutoNextVoid) ((void (*)(id, SEL, id))gOrigTryAutoNextVoid)(self, _cmd, contentVM);
+}
+
+static BOOL FSHookTryAutoNextBool(id self, SEL _cmd, id contentVM) {
+    gLastNativeAutoNextTime = FSNow();
+    BOOL res = NO;
+    if (gOrigTryAutoNextBool) res = ((BOOL (*)(id, SEL, id))gOrigTryAutoNextBool)(self, _cmd, contentVM);
+    FSLog(@"native tryAutoPlayNextFeedAfterContentVM: -> %d", res ? 1 : 0);
+    return res;
+}
+
+static BOOL FSSwizzleSetPlayRate(const char *clsName, IMP *outOrig, IMP hookF, IMP hookD) {
+    Class c = objc_getClass(clsName);
+    if (!c) return NO;
+    Method m = class_getInstanceMethod(c, @selector(setPlayRate:));
+    if (!m || method_getNumberOfArguments(m) != 3) return NO;
+    char arg[32] = {0};
+    method_getArgumentType(m, 2, arg, sizeof(arg));
+    IMP target = NULL;
+    if (arg[0] == 'f') target = hookF;
+    else if (arg[0] == 'd') target = hookD;
+    else {
+        FSLog(@"skip hook %s setPlayRate: arg=%s", clsName, arg);
+        return NO;
+    }
+    *outOrig = method_setImplementation(m, target);
+    FSLog(@"hooked -[%s setPlayRate:] (%s)", clsName, arg);
+    return YES;
+}
+
+static void FSInstallHooks(void) {
+    FSSwizzleSetPlayRate("WCFinderFeedVideoCollectionViewCell", &gOrigCellSetRate, (IMP)FSHookCellSetRateF, (IMP)FSHookCellSetRateD);
+    FSSwizzleSetPlayRate("WCFinderFullMultiMediaTableViewCell", &gOrigTableSetRate, (IMP)FSHookTableSetRateF, (IMP)FSHookTableSetRateD);
+    FSSwizzleSetPlayRate("WCFinderFullNewMultiMediaView", &gOrigMMSetRate, (IMP)FSHookMMSetRateF, (IMP)FSHookMMSetRateD);
+
+    Class cellCls = objc_getClass("WCFinderFeedVideoCollectionViewCell");
+    if (cellCls) {
+        Method mStart = class_getInstanceMethod(cellCls, @selector(onPlayerStartPlay:));
+        if (mStart && method_getNumberOfArguments(mStart) == 3) {
+            char a[16] = {0}; method_getArgumentType(mStart, 2, a, sizeof(a));
+            if (a[0] == '@') {
+                gOrigOnStartPlay = method_setImplementation(mStart, (IMP)FSHookOnStartPlay);
+                FSLog(@"hooked -[WCFinderFeedVideoCollectionViewCell onPlayerStartPlay:]");
+            }
+        }
+        Method mEnd = class_getInstanceMethod(cellCls, @selector(onPlayToEnd));
+        if (mEnd && method_getNumberOfArguments(mEnd) == 2) {
+            gOrigOnPlayToEnd = method_setImplementation(mEnd, (IMP)FSHookOnPlayToEnd);
+            FSLog(@"hooked -[WCFinderFeedVideoCollectionViewCell onPlayToEnd]");
         }
     }
 
-    // 5. Subviews
-    FSLog(@"---- subviews of CELL ----");
-    int counter = 0;
-    FSWalkView(cell, 0, 5, &counter);
-    if (progView) {
-        FSLog(@"---- subviews of ProgressPanel ----");
-        counter = 0;
-        FSWalkView(progView, 0, 4, &counter);
+    Class machineVC = objc_getClass("WCFinderFullFeedMachineViewController");
+    if (machineVC) {
+        SEL sEnd = NSSelectorFromString(@"contentMediaDidEndPlay:contentVM:finderPlayerReport:");
+        Method mVC = class_getInstanceMethod(machineVC, sEnd);
+        if (mVC && method_getNumberOfArguments(mVC) == 5) {
+            gOrigDidEndPlayVC = method_setImplementation(mVC, (IMP)FSHookDidEndPlayVC);
+            FSLog(@"hooked -[WCFinderFullFeedMachineViewController contentMediaDidEndPlay:...]");
+        }
     }
 
-    // 6. Controls & Gestures
-    FSDumpControlsAndGestures();
-
-    FSLog(@"================ PROBE END ================");
+    Class tlBaseVC = objc_getClass("WCFinderTLBaseViewController");
+    if (tlBaseVC) {
+        Method mAuto = class_getInstanceMethod(tlBaseVC, @selector(isClickAutoPlaySwitchOn));
+        if (mAuto && method_getNumberOfArguments(mAuto) == 2) {
+            char r[16] = {0}; method_getReturnType(mAuto, r, sizeof(r));
+            if (r[0] == 'B' || r[0] == 'c') {
+                gOrigIsAutoPlayOn = method_setImplementation(mAuto, (IMP)FSHookIsAutoPlaySwitchOn);
+                FSLog(@"hooked -[WCFinderTLBaseViewController isClickAutoPlaySwitchOn] (%s)", r);
+            }
+        }
+        SEL sTry = NSSelectorFromString(@"tryAutoPlayNextFeedAfterContentVM:");
+        Method mTry = class_getInstanceMethod(tlBaseVC, sTry);
+        if (mTry && method_getNumberOfArguments(mTry) == 3) {
+            char r[16] = {0}; method_getReturnType(mTry, r, sizeof(r));
+            if (r[0] == 'v') {
+                gOrigTryAutoNextVoid = method_setImplementation(mTry, (IMP)FSHookTryAutoNextVoid);
+                FSLog(@"hooked tryAutoPlayNextFeedAfterContentVM: (void)");
+            } else if (r[0] == 'B' || r[0] == 'c') {
+                gOrigTryAutoNextBool = method_setImplementation(mTry, (IMP)FSHookTryAutoNextBool);
+                FSLog(@"hooked tryAutoPlayNextFeedAfterContentVM: (BOOL)");
+            }
+        }
+    }
 }
 
-#pragma mark - 悬浮球（不拦截触摸）
+#pragma mark - 悬浮球
 
 @interface FSBallWindow : UIWindow
 @property (nonatomic, weak) UIView *hitView;
@@ -469,7 +475,6 @@ static void FSRunFullProbe(const char *reason) {
 
 @implementation FSFloatBall {
     FSBallWindow *_window;
-    BOOL _autoProbed;
 }
 
 + (instancetype)shared {
@@ -477,6 +482,10 @@ static void FSRunFullProbe(const char *reason) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ s = [FSFloatBall new]; });
     return s;
+}
+
+- (void)refreshTitle {
+    [_ball setTitle:FSRateLabel(gTargetRate) forState:UIControlStateNormal];
 }
 
 - (void)start {
@@ -513,7 +522,6 @@ static void FSRunFullProbe(const char *reason) {
     _ball.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.72];
     _ball.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     [_ball setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [_ball setTitle:@"PROBE" forState:UIControlStateNormal];
     _ball.exclusiveTouch = YES;
     [_ball addTarget:self action:@selector(onTap) forControlEvents:UIControlEventTouchUpInside];
 
@@ -526,6 +534,7 @@ static void FSRunFullProbe(const char *reason) {
 
     [_window.rootViewController.view addSubview:_ball];
     _window.hitView = _ball;
+    [self refreshTitle];
     FSLog(@"ball: ready at (%.0f,%.0f) size=%.0f screen=%.0fx%.0f", x, y, d, b.size.width, b.size.height);
 
     [NSTimer scheduledTimerWithTimeInterval:0.5
@@ -543,12 +552,18 @@ static void FSRunFullProbe(const char *reason) {
         _window.hidden = !show;
         FSLog(@"ball: %@", show ? @"show" : @"hide");
     }
-    if (show && !_autoProbed) {
-        _autoProbed = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            FSRunFullProbe("auto");
-        });
+    if (show) {
+        FSDumpPlayerStackOnce();
+        UIView *curCell = FSFindActiveFinderView(@"WCFinderFeedVideoCollectionViewCell");
+        if (curCell && curCell != gLastAppliedCell) {
+            gLastAppliedCell = curCell;
+            FSApplyRateToCell(curCell, "tick-new-cell");
+            __weak UIView *wCell = curCell;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (wCell) FSApplyRateToCell(wCell, "tick-new-cell-retry");
+            });
+        }
     }
 }
 
@@ -568,21 +583,32 @@ static void FSRunFullProbe(const char *reason) {
 }
 
 - (void)onTap {
-    [_ball setTitle:@"..." forState:UIControlStateNormal];
-    FSRunFullProbe("tap");
-    [_ball setTitle:@"OK" forState:UIControlStateNormal];
-    __weak FSFloatBall *ws = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        [ws.ball setTitle:@"PROBE" forState:UIControlStateNormal];
-    });
+    NSArray<NSNumber *> *opts = FSRateOptions();
+    NSUInteger idx = 0;
+    for (NSUInteger i = 0; i < opts.count; i++) {
+        if (fabsf(opts[i].floatValue - gTargetRate) < 0.01f) { idx = i; break; }
+    }
+    idx = (idx + 1) % opts.count;
+    gTargetRate = opts[idx].floatValue;
+
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setFloat:gTargetRate forKey:kPrefRate];
+    [ud synchronize];
+
+    [self refreshTitle];
+    FSLog(@"==== TAP -> %@ ====", FSRateLabel(gTargetRate));
+    FSApplyRateNow("tap");
+
     UIImpactFeedbackGenerator *g = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [g impactOccurred];
 }
 
 - (void)onLong:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
-    FSRunFullProbe("long");
+    FSLog(@"==== LONG PRESS DIAG ====");
+    UIView *cell = FSFindActiveFinderView(@"WCFinderFeedVideoCollectionViewCell");
+    FSLog(@"active cell=%@ rate=%.2f", cell ? NSStringFromClass([cell class]) : @"nil", gTargetRate);
+    FSDumpPlayerStackOnce();
 }
 
 @end
@@ -594,6 +620,8 @@ static void FSInitialize(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     if ([ud objectForKey:kPrefRate]) gTargetRate = [ud floatForKey:kPrefRate];
     FSLog(@"loaded. rate=%.2f", gTargetRate);
+
+    FSInstallHooks();
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
