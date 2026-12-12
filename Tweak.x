@@ -33,12 +33,12 @@ static NSTimeInterval FSNow(void) {
 }
 
 static NSArray<NSNumber *> *FSRateOptions(void) {
-    return @[@1.25f, @1.5f, @1.75f, @2.0f, @3.0f];
+    return @[@1.0f, @1.25f, @1.5f, @1.75f, @2.0f];
 }
 
 static NSString *FSRateLabel(float r) {
+    if (fabsf(r - 1.0f) < 0.01f) return @"1x";
     if (fabsf(r - 2.0f) < 0.01f) return @"2x";
-    if (fabsf(r - 3.0f) < 0.01f) return @"3x";
     if (fabsf(r - 1.5f) < 0.01f) return @"1.5x";
     return [NSString stringWithFormat:@"%.2fx", r];
 }
@@ -518,10 +518,10 @@ static void FSInstallHooks(void) {
     _ball.frame = _window.bounds;
     _ball.layer.cornerRadius = d / 2.0;
     _ball.layer.borderWidth = 1.0;
-    _ball.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
-    _ball.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.72];
+    _ball.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+    _ball.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.28];
     _ball.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    [_ball setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [_ball setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.88] forState:UIControlStateNormal];
     _ball.exclusiveTouch = YES;
     [_ball addTarget:self action:@selector(onTap) forControlEvents:UIControlEventTouchUpInside];
 
@@ -553,7 +553,6 @@ static void FSInstallHooks(void) {
         FSLog(@"ball: %@", show ? @"show" : @"hide");
     }
     if (show) {
-        FSDumpPlayerStackOnce();
         UIView *curCell = FSFindActiveFinderView(@"WCFinderFeedVideoCollectionViewCell");
         if (curCell && curCell != gLastAppliedCell) {
             gLastAppliedCell = curCell;
@@ -618,7 +617,14 @@ static void FSInstallHooks(void) {
 __attribute__((constructor))
 static void FSInitialize(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if ([ud objectForKey:kPrefRate]) gTargetRate = [ud floatForKey:kPrefRate];
+    if ([ud objectForKey:kPrefRate]) {
+        float saved = [ud floatForKey:kPrefRate];
+        BOOL valid = NO;
+        for (NSNumber *opt in FSRateOptions()) {
+            if (fabsf(opt.floatValue - saved) < 0.01f) { valid = YES; break; }
+        }
+        gTargetRate = valid ? saved : 1.75f;
+    }
     FSLog(@"loaded. rate=%.2f", gTargetRate);
 
     FSInstallHooks();
