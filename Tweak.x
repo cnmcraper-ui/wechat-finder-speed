@@ -51,6 +51,7 @@ static void FSReplacementPlayImmediately(AVPlayer *self, SEL _cmd, float rate);
 static void FSReplacementReplaceItem(AVPlayer *self, SEL _cmd, AVPlayerItem *item);
 static void FSTick(void);
 static void FSForceRate(AVPlayer *p, const char *why);
+static void FSScanPlayerLayers(void);
 
 static NSArray<NSNumber *> *FSRateOptions(void) {
     static NSArray *arr;
@@ -323,8 +324,25 @@ static void FSHandlePlaybackEnded(AVPlayerItem *item) {
 - (void)tickProxy;
 @end
 
+/// 只让球本身接收触摸，其余区域一律穿透给下层（防止拦截微信的触摸）
+@interface FSBallWindow : UIWindow
+@property (nonatomic, weak) UIView *hitView;
+@end
+
+@implementation FSBallWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    if (v == self || v == self.rootViewController.view) return nil;   // 穿透
+    if (self.hitView) {
+        CGPoint p = [self.hitView convertPoint:point fromView:self];
+        if (![self.hitView pointInside:p withEvent:event]) return nil;
+    }
+    return v;
+}
+@end
+
 @implementation FSFloatBall {
-    UIWindow *_window;
+    FSBallWindow *_window;
     UIButton *_ball;
 }
 
@@ -352,18 +370,19 @@ static void FSHandlePlaybackEnded(AVPlayerItem *item) {
     CGFloat y = [ud objectForKey:kPrefY] ? [ud doubleForKey:kPrefY] : 180.0;
     const CGFloat d = 54.0;
 
-    // 全屏 window：保证触摸区域与视觉一致，不会点到下层视频
-    _window = [[UIWindow alloc] initWithWindowScene:scene];
-    _window.frame = bounds;
+    // 关键：窗口必须只有球那么大。
+    // 之前用全屏 window 会拦截整个屏幕的触摸，导致微信点不动。
+    _window = [[FSBallWindow alloc] initWithWindowScene:scene];
+    _window.frame = CGRectMake(x, y, d, d);
     _window.windowLevel = UIWindowLevelAlert + 100;
     _window.backgroundColor = [UIColor clearColor];
     _window.rootViewController = [UIViewController new];
-    _window.rootViewController.view.frame = bounds;
+    _window.rootViewController.view.frame = _window.bounds;
     _window.rootViewController.view.backgroundColor = [UIColor clearColor];
     _window.hidden = YES;
 
     _ball = [UIButton buttonWithType:UIButtonTypeCustom];
-    _ball.frame = CGRectMake(x, y, d, d);
+    _ball.frame = _window.bounds;
     _ball.layer.cornerRadius = d / 2.0;
     _ball.layer.borderWidth = 1.0;
     _ball.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
@@ -381,8 +400,9 @@ static void FSHandlePlaybackEnded(AVPlayerItem *item) {
     [_ball addGestureRecognizer:lp];
 
     [_window.rootViewController.view addSubview:_ball];
+    _window.hitView = _ball;
     [self refreshTitle];
-    FSLog(@"ball: ready at (%.0f,%.0f) screen=%.0fx%.0f", x, y, bounds.size.width, bounds.size.height);
+    FSLog(@"ball: ready at (%.0f,%.0f) size=%.0f screen=%.0fx%.0f", x, y, d, bounds.size.width, bounds.size.height);
 }
 
 - (void)refreshTitle {
@@ -398,10 +418,10 @@ static void FSHandlePlaybackEnded(AVPlayerItem *item) {
 
 - (void)onPan:(UIPanGestureRecognizer *)g {
     CGPoint t = [g translationInView:_window];
-    CGRect f = _ball.frame;
+    CGRect f = _window.frame;
     f.origin.x += t.x;
     f.origin.y += t.y;
-    _ball.frame = f;
+    _window.frame = f;
     [g setTranslation:CGPointZero inView:_window];
 
     if (g.state == UIGestureRecognizerStateEnded) {
@@ -573,9 +593,46 @@ static BOOL FSAnyVideoPlaying(void) {
 }
 
 static void FSTick(void) {
+    FSScanPlayerLayers();     // 先从图层反查播放器（微信可能不走我们 hook 的入口）
     FSForceRateAll("tick");
     BOOL show = FSInFinderContext() || FSAnyVideoPlaying();
     [[FSFloatBall shared] setBallVisible:show];
+}
+
+/// 从 AVPlayerLayer 反查 AVPlayer 并登记。
+/// 微信视频号很可能用 AVPlayerLayer 直接渲染，不经过我们 hook 的方法。
+static void FSScanPlayerLayers(void) {    NSMutableArray *all = [NSMutableArray array];
+    for (UIWindow *w in FSAllWindows()) {
+        if ([w isKindOfClass:[FSBallWindow class]]) continue;
+        FSCollectViews(w, all, 0);
+    }
+
+    static int logged = 0;
+    for (UIView *v in all) {
+        CALayer *layer = v.layer;
+        if ([layer isKindOfClass:[AVPlayerLayer class]]) {
+            AVPlayer *p = ((AVPlayerLayer *)layer).player;
+            if (p) {
+                if (gPlayers) [gPlayers addObject:p];
+                if (kVerboseLog && logged < 10) {
+                    logged++;
+                    FSLog(@"found via layer: %@ rate=%.2f", NSStringFromClass(object_getClass(p)), p.rate);
+                }
+            }
+        }
+        for (CALayer *sub in layer.sublayers) {
+            if ([sub isKindOfClass:[AVPlayerLayer class]]) {
+                AVPlayer *p = ((AVPlayerLayer *)sub).player;
+                if (p) {
+                    if (gPlayers) [gPlayers addObject:p];
+                    if (kVerboseLog && logged < 10) {
+                        logged++;
+                        FSLog(@"found via sublayer: %@ rate=%.2f", NSStringFromClass(object_getClass(p)), p.rate);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #pragma mark - 安装
