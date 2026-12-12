@@ -16,6 +16,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <math.h>
+#import <string.h>
 
 #pragma mark - 配置
 
@@ -52,6 +53,8 @@ static void FSReplacementReplaceItem(AVPlayer *self, SEL _cmd, AVPlayerItem *ite
 static void FSTick(void);
 static void FSForceRate(AVPlayer *p, const char *why);
 static void FSScanPlayerLayers(void);
+static void FSDumpClassNames(void);
+static void FSDumpViewTree(void);
 
 static NSArray<NSNumber *> *FSRateOptions(void) {
     static NSArray *arr;
@@ -473,7 +476,11 @@ static void FSHandlePlaybackEnded(AVPlayerItem *item) {
               NSStringFromClass(object_getClass(p)), p.rate, FSURLIsFinder(u), u);
     }
 
-    NSString *msg = [NSString stringWithFormat:@"players=%lu\nswizzled=%lu\n详见 Console 过滤 FinderSpeed",
+    // 全量诊断：类名 + 视图树
+    FSDumpClassNames();
+    FSDumpViewTree();
+
+    NSString *msg = [NSString stringWithFormat:@"players=%lu\nswizzled=%lu\n已输出类名/视图树到 Console",
                      (unsigned long)snap.count, (unsigned long)gOrigSetRateMap.count];
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FinderSpeed 诊断"
                                                                message:msg
@@ -592,8 +599,55 @@ static BOOL FSAnyVideoPlaying(void) {
     return NO;
 }
 
+/// 诊断：枚举所有类名含关键字的类，输出到 syslog。
+/// 用来定位微信视频号真实使用的播放器类。
+static void FSDumpClassNames(void) {
+    int total = objc_getClassList(NULL, 0);
+    if (total <= 0) return;
+    Class *classes = (Class *)malloc(sizeof(Class) * total);
+    total = objc_getClassList(classes, total);
+
+    const char *keys[] = {"Finder", "Player", "Video", "Media"};
+    const int nkeys = 4;
+
+    for (int k = 0; k < nkeys; k++) {
+        FSLog(@"==== classes containing \"%s\" ====", keys[k]);
+        int shown = 0;
+        for (int i = 0; i < total && shown < 120; i++) {
+            const char *nm = class_getName(classes[i]);
+            if (!nm) continue;
+            if (strstr(nm, keys[k]) == NULL) continue;
+            FSLog(@"  CLS %s", nm);
+            shown++;
+        }
+        FSLog(@"==== end \"%s\" (%d shown) ====", keys[k], shown);
+    }
+    free(classes);
+}
+
+/// 诊断：打印当前所有视图的类名（找播放器容器）
+static void FSDumpViewTree(void) {
+    NSMutableArray *all = [NSMutableArray array];
+    for (UIWindow *w in FSAllWindows()) {
+        if ([w isKindOfClass:[FSBallWindow class]]) continue;
+        FSCollectViews(w, all, 0);
+    }
+    FSLog(@"==== view classes (%lu views) ====", (unsigned long)all.count);
+    int shown = 0;
+    for (UIView *v in all) {
+        if (shown++ > 150) break;
+        NSString *cls = NSStringFromClass([v class]);
+        if ([cls containsString:@"Player"] || [cls containsString:@"Video"] ||
+            [cls containsString:@"Finder"] || [cls containsString:@"MM"] ||
+            [cls containsString:@"WC"]) {
+            FSLog(@"  VIEW %@  frame=%@", cls, NSStringFromCGRect(v.frame));
+        }
+    }
+    FSLog(@"==== end view tree ====");
+}
+
 static void FSTick(void) {
-    FSScanPlayerLayers();     // 先从图层反查播放器（微信可能不走我们 hook 的入口）
+    FSScanPlayerLayers();
     FSForceRateAll("tick");
     BOOL show = FSInFinderContext() || FSAnyVideoPlaying();
     [[FSFloatBall shared] setBallVisible:show];
