@@ -1,18 +1,18 @@
 //
 //  Tweak.x  —  FinderSpeed
-//  微信视频号：悬浮球循环切倍率 + 默认倍速 + 播完自动下一条
+//  微信视频号：悬浮球循环切倍率 + 强制倍速 + 播完自动下一条
 //
-//  关键设计（针对「球出现但倍率无效」）：
-//  1. 不只 swizzle AVPlayer，而是遍历全部 AVPlayer 子类逐个 swizzle。
-//     微信很可能用子类重写了 setRate:，只改父类无效。
-//  2. hook init / replaceCurrentItem 把播放器实例登记进弱表，
-//     不依赖 setRate: 被调用。
-//  3. 0.4s 定时器兜底：发现 rate 掉回 1.0 就再压一次。
+//  针对实测发现的问题：
+//  1. 球窗口用全屏 window + 按钮定位，避免「点不到球」的坐标错位。
+//  2. 微信视频号自带「倍速」按钮，rate 由微信控制。
+//     因此补 hook setRate:time:atHostTime:（微信可能走这个新 API）。
+//  3. 加 KVO 监听 rate，一旦掉回 1.0 立刻纠偏（带重入保护）。
 //
 
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
+#import <CoreMedia/CoreMedia.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <math.h>
@@ -23,7 +23,7 @@ static const BOOL kScopeAllVideos = YES;
 static const BOOL kEnableAutoNext = YES;
 static const double kAutoNextDelay = 0.35;
 static const BOOL kVerboseLog = YES;
-static const double kTickInterval = 0.4;
+static const double kTickInterval = 0.5;
 
 #define FSLog(fmt, ...) do { if (kVerboseLog) NSLog(@"[FinderSpeed] " fmt, ##__VA_ARGS__); } while (0)
 
@@ -39,6 +39,10 @@ static IMP gOrigSetRateRoot = NULL;
 static IMP gOrigPlay = NULL;
 static IMP gOrigPlayImmediately = NULL;
 static IMP gOrigReplaceItem = NULL;
+static IMP gOrigSetRateTime = NULL;
+
+static BOOL gApplyingRate = NO;
+static float gTargetRate = 1.75f;
 
 // 前置声明
 static void FSReplacementSetRate(AVPlayer *self, SEL _cmd, float rate);
@@ -46,8 +50,7 @@ static void FSReplacementPlay(AVPlayer *self, SEL _cmd);
 static void FSReplacementPlayImmediately(AVPlayer *self, SEL _cmd, float rate);
 static void FSReplacementReplaceItem(AVPlayer *self, SEL _cmd, AVPlayerItem *item);
 static void FSTick(void);
-
-static float gTargetRate = 1.75f;
+static void FSForceRate(AVPlayer *p, const char *why);
 
 static NSArray<NSNumber *> *FSRateOptions(void) {
     static NSArray *arr;
@@ -115,7 +118,7 @@ static BOOL FSIsFinderPlayer(AVPlayer *p) {
     return FSURLIsFinder(FSPlayerURL(p));
 }
 
-#pragma mark - 倍速应用（核心）
+#pragma mark - 倍速应用
 
 static IMP FSOrigSetRateFor(id self) {
     Class c = object_getClass(self);
@@ -130,16 +133,17 @@ static IMP FSOrigSetRateFor(id self) {
 static void FSForceRate(AVPlayer *p, const char *why) {
     if (!p) return;
     float cur = p.rate;
-    if (cur <= 0.01f) return;                          // 暂停/停止
-    if (fabsf(cur - gTargetRate) < 0.01f) return;      // 已是目标
+    if (cur <= 0.01f) return;
+    if (fabsf(cur - gTargetRate) < 0.01f) return;
     if (!kScopeAllVideos && !FSIsFinderPlayer(p)) return;
 
     IMP orig = FSOrigSetRateFor(p);
     if (!orig) return;
 
-    FSLog(@"force(%s) %.2f -> %.2f  %@", why, cur, gTargetRate,
-          [NSStringFromClass(object_getClass(p)) substringToIndex:MIN(24u, (unsigned)NSStringFromClass(object_getClass(p)).length)]);
+    FSLog(@"force(%s) %.2f -> %.2f", why, cur, gTargetRate);
+    gApplyingRate = YES;
     ((void (*)(id, SEL, float))orig)(p, @selector(setRate:), gTargetRate);
+    gApplyingRate = NO;
 }
 
 static void FSForceRateAll(const char *why) {
@@ -147,52 +151,6 @@ static void FSForceRateAll(const char *why) {
     for (AVPlayer *p in snap) {
         FSForceRate(p, why);
     }
-}
-
-/// 遍历所有 AVPlayer 子类，swizzle 其自身重写的 setRate:
-static int FSSwizzleAVPlayerSubclasses(void) {
-    Class root = NSClassFromString(@"AVPlayer");
-    if (!root) return 0;
-
-    int total = objc_getClassList(NULL, 0);
-    if (total <= 0) return 0;
-
-    Class *classes = (Class *)malloc(sizeof(Class) * total);
-    total = objc_getClassList(classes, total);
-
-    int swizzled = 0;
-    for (int i = 0; i < total; i++) {
-        Class c = classes[i];
-        if (c == root) continue;
-
-        // 是否 AVPlayer 子类
-        BOOL isSub = NO;
-        for (Class s = class_getSuperclass(c); s; s = class_getSuperclass(s)) {
-            if (s == root) { isSub = YES; break; }
-        }
-        if (!isSub) continue;
-
-        // 只处理自己实现了 setRate: 的类
-        unsigned int mcount = 0;
-        Method *methods = class_copyMethodList(c, &mcount);
-        for (unsigned int j = 0; j < mcount; j++) {
-            SEL sel = method_getName(methods[j]);
-            if (!sel_isEqual(sel, @selector(setRate:))) continue;
-
-            IMP cur = method_getImplementation(methods[j]);
-            if (cur == (IMP)FSReplacementSetRate) break;   // 已处理
-
-            NSString *key = NSStringFromClass(c);
-            gOrigSetRateMap[key] = [NSValue valueWithPointer:cur];
-            method_setImplementation(methods[j], (IMP)FSReplacementSetRate);
-            FSLog(@"swizzled %@ setRate:", key);
-            swizzled++;
-            break;
-        }
-        free(methods);
-    }
-    free(classes);
-    return swizzled;
 }
 
 #pragma mark - 自动下一条
@@ -345,7 +303,7 @@ static void FSHandlePlaybackEnded(AVPlayerItem *item) {
     NSString *u = @"";
     AVAsset *a = item.asset;
     if ([a isKindOfClass:[AVURLAsset class]]) u = ((AVURLAsset *)a).URL.absoluteString ?: @"";
-    FSLog(@"ended: finder=%d url=%@", FSURLIsFinder(u), u.length > 120 ? [u substringToIndex:120] : u);
+    FSLog(@"ended: finder=%d", FSURLIsFinder(u));
 
     if (!FSURLIsFinder(u) && !kScopeAllVideos) return;
 
@@ -387,38 +345,44 @@ static void FSHandlePlaybackEnded(AVPlayerItem *item) {
         return;
     }
 
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    CGFloat x = [ud objectForKey:kPrefX] ? [ud doubleForKey:kPrefX] : 12.0;
-    CGFloat y = [ud objectForKey:kPrefY] ? [ud doubleForKey:kPrefY] : 180.0;
-    const CGFloat d = 52.0;
+    CGRect bounds = scene.coordinateSpace.bounds;
 
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    CGFloat x = [ud objectForKey:kPrefX] ? [ud doubleForKey:kPrefX] : bounds.size.width - 70.0;
+    CGFloat y = [ud objectForKey:kPrefY] ? [ud doubleForKey:kPrefY] : 180.0;
+    const CGFloat d = 54.0;
+
+    // 全屏 window：保证触摸区域与视觉一致，不会点到下层视频
     _window = [[UIWindow alloc] initWithWindowScene:scene];
-    _window.frame = CGRectMake(x, y, d, d);
+    _window.frame = bounds;
     _window.windowLevel = UIWindowLevelAlert + 100;
     _window.backgroundColor = [UIColor clearColor];
     _window.rootViewController = [UIViewController new];
+    _window.rootViewController.view.frame = bounds;
     _window.rootViewController.view.backgroundColor = [UIColor clearColor];
-    _window.hidden = YES;   // 默认隐藏，进视频号才显示
+    _window.hidden = YES;
 
     _ball = [UIButton buttonWithType:UIButtonTypeCustom];
-    _ball.frame = CGRectMake(0, 0, d, d);
+    _ball.frame = CGRectMake(x, y, d, d);
     _ball.layer.cornerRadius = d / 2.0;
     _ball.layer.borderWidth = 1.0;
-    _ball.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.4].CGColor;
-    _ball.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.68];
+    _ball.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
+    _ball.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.7];
     _ball.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     [_ball setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _ball.exclusiveTouch = YES;
     [_ball addTarget:self action:@selector(onTap) forControlEvents:UIControlEventTouchUpInside];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
     [_ball addGestureRecognizer:pan];
 
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onLongPress:)];
+    lp.minimumPressDuration = 0.8;
     [_ball addGestureRecognizer:lp];
 
     [_window.rootViewController.view addSubview:_ball];
     [self refreshTitle];
-    FSLog(@"ball: ready at (%.0f,%.0f)", x, y);
+    FSLog(@"ball: ready at (%.0f,%.0f) screen=%.0fx%.0f", x, y, bounds.size.width, bounds.size.height);
 }
 
 - (void)refreshTitle {
@@ -433,23 +397,23 @@ static void FSHandlePlaybackEnded(AVPlayerItem *item) {
 }
 
 - (void)onPan:(UIPanGestureRecognizer *)g {
-    CGPoint t = [g translationInView:g.view.superview];
-    CGRect f = _window.frame;
+    CGPoint t = [g translationInView:_window];
+    CGRect f = _ball.frame;
     f.origin.x += t.x;
     f.origin.y += t.y;
-    _window.frame = f;
-    [g setTranslation:CGPointZero inView:g.view.superview];
+    _ball.frame = f;
+    [g setTranslation:CGPointZero inView:_window];
 
     if (g.state == UIGestureRecognizerStateEnded) {
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
         [ud setDouble:f.origin.x forKey:kPrefX];
         [ud setDouble:f.origin.y forKey:kPrefY];
         [ud synchronize];
+        FSLog(@"ball moved to (%.0f,%.0f)", f.origin.x, f.origin.y);
     }
 }
 
 - (void)onTap {
-    // 循环切档：1.25 → 1.5 → 1.75 → 2 → 3 → 1.25
     NSArray *opts = FSRateOptions();
     NSUInteger idx = 0;
     for (NSUInteger i = 0; i < opts.count; i++) {
@@ -463,16 +427,14 @@ static void FSHandlePlaybackEnded(AVPlayerItem *item) {
     [ud synchronize];
 
     [self refreshTitle];
-    FSLog(@"tap -> %.2f", gTargetRate);
+    FSLog(@"==== TAP -> %.2f  players=%lu ====", gTargetRate, (unsigned long)gPlayers.allObjects.count);
 
-    // 立刻压一次；如果播放器还没登记（比如刚开始加载），0.3s 后再压一次
     FSForceRateAll("tap");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         FSForceRateAll("tap-retry");
     });
 
-    // 触觉反馈，确认点击生效
     UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [gen impactOccurred];
 }
@@ -481,20 +443,20 @@ static void FSHandlePlaybackEnded(AVPlayerItem *item) {
     if (g.state != UIGestureRecognizerStateBegan) return;
 
     NSArray *snap = gPlayers.allObjects;
-    FSLog(@"==== diag ====");
-    FSLog(@"target=%.2f  players=%lu", gTargetRate, (unsigned long)snap.count);
-    FSLog(@"swizzled classes: %@", gOrigSetRateMap.allKeys);
+    FSLog(@"==== DIAG ====");
+    FSLog(@"target=%.2f players=%lu swizzled=%@", gTargetRate,
+          (unsigned long)snap.count, gOrigSetRateMap.allKeys);
     for (AVPlayer *p in snap) {
         NSString *u = FSPlayerURL(p);
         if (u.length > 90) u = [u substringToIndex:90];
-        FSLog(@"  %@ rate=%.2f finder=%d %@",
+        FSLog(@"  cls=%@ rate=%.2f finder=%d url=%@",
               NSStringFromClass(object_getClass(p)), p.rate, FSURLIsFinder(u), u);
     }
 
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"诊断已输出"
-                                                               message:[NSString stringWithFormat:@"players=%lu  swizzled=%lu\n详见 Console",
-                                                                        (unsigned long)snap.count,
-                                                                        (unsigned long)gOrigSetRateMap.count]
+    NSString *msg = [NSString stringWithFormat:@"players=%lu\nswizzled=%lu\n详见 Console 过滤 FinderSpeed",
+                     (unsigned long)snap.count, (unsigned long)gOrigSetRateMap.count];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FinderSpeed 诊断"
+                                                               message:msg
                                                         preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
     [self present:ac];
@@ -503,10 +465,12 @@ static void FSHandlePlaybackEnded(AVPlayerItem *item) {
 - (UIViewController *)topController {
     UIViewController *top = nil;
     for (UIWindow *w in FSAllWindows()) {
+        if (w == _window) continue;
         UIViewController *vc = w.rootViewController;
         while (vc.presentedViewController) vc = vc.presentedViewController;
         if (vc) top = vc;
     }
+    if (!top) top = _window.rootViewController;
     return top;
 }
 
@@ -532,14 +496,27 @@ static void FSReplacementSetRate(AVPlayer *self, SEL _cmd, float rate) {
         FSLog(@"setRate: %.3f %@", rate, NSStringFromClass(object_getClass(self)));
     }
 
-    if (rate > 0.01f && rate <= 1.001f) {
-        if (kScopeAllVideos || FSIsFinderPlayer(self)) {
-            rate = gTargetRate;
-        }
+    if (!gApplyingRate && rate > 0.01f && rate <= 1.001f) {
+        if (kScopeAllVideos || FSIsFinderPlayer(self)) rate = gTargetRate;
     }
 
     IMP orig = FSOrigSetRateFor(self);
     if (orig) ((void (*)(id, SEL, float))orig)(self, _cmd, rate);
+}
+
+/// 微信可能走这个新 API：-setRate:time:atHostTime:
+static void FSReplacementSetRateTime(AVPlayer *self, SEL _cmd, float rate, CMTime time, CMTime hostTime) {
+    if (gPlayers && self) [gPlayers addObject:self];
+
+    FSLog(@"setRate:time:atHostTime: %.3f", rate);
+
+    if (!gApplyingRate && rate > 0.01f && rate <= 1.001f) {
+        if (kScopeAllVideos || FSIsFinderPlayer(self)) rate = gTargetRate;
+    }
+
+    if (gOrigSetRateTime) {
+        ((void (*)(id, SEL, float, CMTime, CMTime))gOrigSetRateTime)(self, _cmd, rate, time, hostTime);
+    }
 }
 
 static void FSReplacementPlay(AVPlayer *self, SEL _cmd) {
@@ -555,7 +532,7 @@ static void FSReplacementPlay(AVPlayer *self, SEL _cmd) {
 
 static void FSReplacementPlayImmediately(AVPlayer *self, SEL _cmd, float rate) {
     if (gPlayers && self) [gPlayers addObject:self];
-    if (rate > 0.01f && rate <= 1.001f) {
+    if (!gApplyingRate && rate > 0.01f && rate <= 1.001f) {
         if (kScopeAllVideos || FSIsFinderPlayer(self)) rate = gTargetRate;
     }
     ((void (*)(id, SEL, float))gOrigPlayImmediately)(self, _cmd, rate);
@@ -564,10 +541,9 @@ static void FSReplacementPlayImmediately(AVPlayer *self, SEL _cmd, float rate) {
 static void FSReplacementReplaceItem(AVPlayer *self, SEL _cmd, AVPlayerItem *item) {
     ((void (*)(id, SEL, id))gOrigReplaceItem)(self, _cmd, item);
     if (gPlayers && self) [gPlayers addObject:self];
-    FSLog(@"replaceItem: %@", NSStringFromClass(object_getClass(self)));
 
     __weak AVPlayer *ws = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         FSForceRate(ws, "replaceItem");
     });
@@ -589,7 +565,6 @@ static BOOL FSInFinderContext(void) {
     return NO;
 }
 
-/// 是否有任意视频正在播放（兜底判据：保证球不会彻底消失）
 static BOOL FSAnyVideoPlaying(void) {
     for (AVPlayer *p in gPlayers.allObjects) {
         if (p.rate > 0.01f) return YES;
@@ -598,10 +573,7 @@ static BOOL FSAnyVideoPlaying(void) {
 }
 
 static void FSTick(void) {
-    // 1. 纠偏
     FSForceRateAll("tick");
-
-    // 2. 球显隐：视频号上下文 或 有视频在播（兜底，避免判据失效时球彻底消失）
     BOOL show = FSInFinderContext() || FSAnyVideoPlaying();
     [[FSFloatBall shared] setBallVisible:show];
 }
@@ -621,7 +593,6 @@ static void FSInitialize(void) {
     Class avPlayer = NSClassFromString(@"AVPlayer");
     if (!avPlayer) { FSLog(@"AVPlayer 不存在"); return; }
 
-    // 根类 setRate:
     Method m = class_getInstanceMethod(avPlayer, @selector(setRate:));
     if (m) {
         IMP cur = method_getImplementation(m);
@@ -629,15 +600,21 @@ static void FSInitialize(void) {
             gOrigSetRateRoot = cur;
             method_setImplementation(m, (IMP)FSReplacementSetRate);
             gOrigSetRateMap[@"AVPlayer"] = [NSValue valueWithPointer:cur];
-            FSLog(@"hooked AVPlayer setRate:");
+            FSLog(@"hooked setRate:");
         }
     }
 
-    // 子类 setRate:
-    int n = FSSwizzleAVPlayerSubclasses();
-    FSLog(@"subclass setRate: swizzled %d", n);
+    SEL stSel = NSSelectorFromString(@"setRate:time:atHostTime:");
+    Method st = class_getInstanceMethod(avPlayer, stSel);
+    if (st) {
+        IMP cur = method_getImplementation(st);
+        if (cur != (IMP)FSReplacementSetRateTime) {
+            gOrigSetRateTime = cur;
+            method_setImplementation(st, (IMP)FSReplacementSetRateTime);
+            FSLog(@"hooked setRate:time:atHostTime:");
+        }
+    }
 
-    // play
     Method p = class_getInstanceMethod(avPlayer, @selector(play));
     if (p) {
         IMP cur = method_getImplementation(p);
@@ -648,7 +625,6 @@ static void FSInitialize(void) {
         }
     }
 
-    // playImmediatelyAtRate:
     SEL pimSel = NSSelectorFromString(@"playImmediatelyAtRate:");
     Method pim = class_getInstanceMethod(avPlayer, pimSel);
     if (pim) {
@@ -660,7 +636,6 @@ static void FSInitialize(void) {
         }
     }
 
-    // replaceCurrentItemWithPlayerItem:
     Method rep = class_getInstanceMethod(avPlayer, @selector(replaceCurrentItemWithPlayerItem:));
     if (rep) {
         IMP cur = method_getImplementation(rep);
@@ -671,7 +646,6 @@ static void FSInitialize(void) {
         }
     }
 
-    // 播完
     [[NSNotificationCenter defaultCenter] addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
                                                      object:nil
                                                       queue:[NSOperationQueue mainQueue]
@@ -681,15 +655,11 @@ static void FSInitialize(void) {
         }
     }];
 
-    // 延迟再扫一遍子类（有些类懒加载）
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        int again = FSSwizzleAVPlayerSubclasses();
-        FSLog(@"rescan swizzled %d more", again);
         [[FSFloatBall shared] start];
     });
 
-    // 定时器
     [NSTimer scheduledTimerWithTimeInterval:kTickInterval
                                      target:[FSFloatBall shared]
                                    selector:@selector(tickProxy)
