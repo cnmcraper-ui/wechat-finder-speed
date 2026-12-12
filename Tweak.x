@@ -464,7 +464,17 @@ static void FSHandlePlaybackEnded(AVPlayerItem *item) {
 
     [self refreshTitle];
     FSLog(@"tap -> %.2f", gTargetRate);
+
+    // 立刻压一次；如果播放器还没登记（比如刚开始加载），0.3s 后再压一次
     FSForceRateAll("tap");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        FSForceRateAll("tap-retry");
+    });
+
+    // 触觉反馈，确认点击生效
+    UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [gen impactOccurred];
 }
 
 - (void)onLongPress:(UILongPressGestureRecognizer *)g {
@@ -579,13 +589,21 @@ static BOOL FSInFinderContext(void) {
     return NO;
 }
 
+/// 是否有任意视频正在播放（兜底判据：保证球不会彻底消失）
+static BOOL FSAnyVideoPlaying(void) {
+    for (AVPlayer *p in gPlayers.allObjects) {
+        if (p.rate > 0.01f) return YES;
+    }
+    return NO;
+}
+
 static void FSTick(void) {
     // 1. 纠偏
     FSForceRateAll("tick");
 
-    // 2. 球显隐
-    BOOL inFinder = FSInFinderContext();
-    [[FSFloatBall shared] setBallVisible:inFinder];
+    // 2. 球显隐：视频号上下文 或 有视频在播（兜底，避免判据失效时球彻底消失）
+    BOOL show = FSInFinderContext() || FSAnyVideoPlaying();
+    [[FSFloatBall shared] setBallVisible:show];
 }
 
 #pragma mark - 安装
